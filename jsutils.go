@@ -4,36 +4,120 @@ package wasmsqlite
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"sync"
 	"syscall/js"
 	"time"
 )
 
-// callAsync calls a JavaScript async function and waits for the result
-func callAsync(method js.Value, args ...any) (js.Value, error) {
-	// Call the method
-	promise := method.Invoke(args...)
-	if promise.IsUndefined() {
+// The SQLite OO API signals a failed statement by throwing a JavaScript
+// exception. syscall/js turns a thrown value into a Go panic, so the driver
+// must catch it in JavaScript, not in Go: the TinyGo release worker builds with
+// -panic=trap, where recover() never runs and a panic traps the whole wasm
+// module (the worker dies silently and every RPC hangs).
+//
+// callHelperSource is installed once as a plain JavaScript function. It runs
+// obj[method](...args) (or new obj(...args)) inside try/catch and reports the
+// outcome as {ok, value} or {ok, error}.
+const callHelperSource = `(function(obj, method, args, construct) {
+	try {
+		if (construct) {
+			return { ok: true, value: Reflect.construct(obj, args) };
+		}
+		var fn = obj[method];
+		if (typeof fn !== "function") {
+			return { ok: false, error: "not a function: " + String(method) };
+		}
+		return { ok: true, value: fn.apply(obj, args) };
+	} catch (e) {
+		var msg;
+		try {
+			msg = (e !== null && e !== undefined && e.message !== undefined)
+				? String(e.message)
+				: String(e);
+		} catch (_) {
+			msg = "javascript exception";
+		}
+		return { ok: false, error: msg };
+	}
+})`
+
+var (
+	callHelperOnce sync.Once
+	callHelperVal  js.Value
+)
+
+// callHelper returns the JavaScript try/catch wrapper, creating it on first
+// use. Creating it needs the Function constructor, i.e. a page whose CSP allows
+// it (no restrictive script-src without 'unsafe-eval'; godash's web output has
+// no CSP).
+func callHelper() js.Value {
+	callHelperOnce.Do(func() {
+		callHelperVal = js.Global().Get("Function").
+			New("return " + callHelperSource).
+			Invoke()
+	})
+	return callHelperVal
+}
+
+// jsCall calls obj[method](args...) and converts a JavaScript exception into a
+// Go error instead of a panic.
+func jsCall(obj js.Value, method string, args ...any) (js.Value, error) {
+	return jsInvoke(obj, method, args, false)
+}
+
+// jsNew is jsCall for a constructor: new obj(...args).
+func jsNew(ctor js.Value, args ...any) (js.Value, error) {
+	return jsInvoke(ctor, "", args, true)
+}
+
+func jsInvoke(obj js.Value, method string, args []any, construct bool) (js.Value, error) {
+	res := callHelper().Invoke(obj, method, js.ValueOf(args), construct)
+	if !res.Get("ok").Bool() {
+		return js.Undefined(), errors.New(res.Get("error").String())
+	}
+	return res.Get("value"), nil
+}
+
+// boolValue and intValue read a JavaScript result without panicking on an
+// unexpected type.
+func boolValue(v js.Value) bool {
+	return v.Type() == js.TypeBoolean && v.Bool()
+}
+
+func intValue(v js.Value) int {
+	if v.Type() == js.TypeNumber {
+		return v.Int()
+	}
+	return 0
+}
+
+func stringValue(v js.Value) string {
+	if v.Type() == js.TypeString {
+		return v.String()
+	}
+	return ""
+}
+
+// callAsync invokes an async JavaScript function and waits for its promise. It
+// never relies on recover: the promise handlers are ordinary js.Func values and
+// the invocation itself goes through jsCall.
+func callAsync(obj js.Value, method string, args ...any) (js.Value, error) {
+	promise, err := jsCall(obj, method, args...)
+	if err != nil {
+		return js.Undefined(), err
+	}
+	if promise.IsUndefined() || promise.IsNull() {
 		return js.Undefined(), fmt.Errorf("method did not return a promise")
 	}
 
-	// Wait for the promise to resolve
 	done := make(chan struct {
 		result js.Value
 		err    error
 	}, 1)
 
-	// Handle promise resolution
 	then := js.FuncOf(func(this js.Value, args []js.Value) any {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- struct {
-					result js.Value
-					err    error
-				}{js.Undefined(), fmt.Errorf("promise then handler panicked: %v", r)}
-			}
-		}()
-
 		var result js.Value
 		if len(args) > 0 {
 			result = args[0]
@@ -41,17 +125,18 @@ func callAsync(method js.Value, args ...any) (js.Value, error) {
 			result = js.Undefined()
 		}
 
-		// Check if result indicates error
-		if !result.IsUndefined() && !result.Get("ok").IsUndefined() {
-			if !result.Get("ok").Bool() {
-				errorMsg := "unknown error"
-				if !result.Get("error").IsUndefined() {
-					errorMsg = result.Get("error").String()
+		// sqlite3InitModule resolves to the module object itself; other
+		// thenables may resolve to {ok, error}.
+		if !result.IsUndefined() && !result.IsNull() && !result.Get("ok").IsUndefined() {
+			if !boolValue(result.Get("ok")) {
+				msg := stringValue(result.Get("error"))
+				if msg == "" {
+					msg = "unknown error"
 				}
 				done <- struct {
 					result js.Value
 					err    error
-				}{js.Undefined(), fmt.Errorf("%s", errorMsg)}
+				}{js.Undefined(), errors.New(msg)}
 				return nil
 			}
 		}
@@ -64,44 +149,34 @@ func callAsync(method js.Value, args ...any) (js.Value, error) {
 	})
 	defer then.Release()
 
-	// Handle promise rejection
 	catch := js.FuncOf(func(this js.Value, args []js.Value) any {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- struct {
-					result js.Value
-					err    error
-				}{js.Undefined(), fmt.Errorf("promise catch handler panicked: %v", r)}
-			}
-		}()
-
-		errorMsg := "unknown error"
+		msg := "unknown error"
 		if len(args) > 0 {
-			error := args[0]
-			// Try to extract more details from the error
-			if !error.IsUndefined() {
-				if !error.Get("message").IsUndefined() {
-					errorMsg = error.Get("message").String()
-				} else if !error.Get("toString").IsUndefined() {
-					errorMsg = error.Call("toString").String()
-				} else {
-					errorMsg = error.String()
+			reason := args[0]
+			if !reason.IsUndefined() && !reason.IsNull() {
+				if m := stringValue(reason.Get("message")); m != "" {
+					msg = m
+				} else if s := stringValue(reason); s != "" {
+					msg = s
 				}
 			}
 		}
-
 		done <- struct {
 			result js.Value
 			err    error
-		}{js.Undefined(), fmt.Errorf("%s", errorMsg)}
+		}{js.Undefined(), errors.New(msg)}
 		return nil
 	})
 	defer catch.Release()
 
-	// Attach handlers
-	promise.Call("then", then).Call("catch", catch)
+	next, err := jsCall(promise, "then", then)
+	if err != nil {
+		return js.Undefined(), fmt.Errorf("promise then: %w", err)
+	}
+	if _, err := jsCall(next, "catch", catch); err != nil {
+		return js.Undefined(), fmt.Errorf("promise catch: %w", err)
+	}
 
-	// Wait for completion
 	result := <-done
 	return result.result, result.err
 }

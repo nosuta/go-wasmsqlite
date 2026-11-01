@@ -34,13 +34,15 @@ func (b *APIOO) Init() error {
 	if !b.sqlite.IsNull() && !b.sqlite.IsUndefined() {
 		return nil
 	}
-	sqlite3InitModule := js.Global().Get("sqlite3InitModule")
-	if sqlite3InitModule.IsUndefined() {
+	if js.Global().Get("sqlite3InitModule").IsUndefined() {
 		return fmt.Errorf("missing sqlite3InitModule")
 	}
-	sqlite, err := callAsync(sqlite3InitModule)
+	sqlite, err := callAsync(js.Global(), "sqlite3InitModule")
 	if err != nil {
-		return fmt.Errorf("failed to initialize sqlite3: %s", err)
+		return fmt.Errorf("failed to initialize sqlite3: %w", err)
+	}
+	if sqlite.IsUndefined() || sqlite.IsNull() {
+		return fmt.Errorf("failed to initialize sqlite3: no module returned")
 	}
 	b.sqlite = sqlite
 	return nil
@@ -79,7 +81,10 @@ func (b *APIOO) Open(path, vfs string) (string, error) {
 		name += separator + "opfs-unlock-asap=1"
 	}
 
-	db := opfsDb.New(name, "c")
+	db, err := jsNew(opfsDb, name, "c")
+	if err != nil {
+		return "", fmt.Errorf("failed to open database: %w", err)
+	}
 	if db.IsNull() || db.IsUndefined() {
 		return "", fmt.Errorf("failed to create database")
 	}
@@ -89,19 +94,17 @@ func (b *APIOO) Open(path, vfs string) (string, error) {
 
 // Exec executes a SQL statement.
 func (b *APIOO) Exec(sqlStr string, params []any) (rowsAffected int, lastInsertId int, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("sqlite exec failed: %v", r)
-		}
-	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.database.IsUndefined() {
+	if b.database.IsUndefined() || b.database.IsNull() {
 		return 0, 0, fmt.Errorf("missing database")
 	}
 
-	beforeChanges := b.database.Call("changes", true).Int()
+	beforeChanges, err := b.changes()
+	if err != nil {
+		return 0, 0, err
+	}
 
 	// With no bound parameters, run the statement(s) through the OO exec(),
 	// which executes every statement in the string. The prepare/step path
@@ -109,59 +112,77 @@ func (b *APIOO) Exec(sqlStr string, params []any) (rowsAffected int, lastInsertI
 	// (schema migrations such as "CREATE TABLE ...; CREATE INDEX ...") would
 	// otherwise silently drop everything after the first semicolon.
 	if len(params) == 0 {
-		b.database.Call("exec", map[string]any{"sql": sqlStr})
-		rowsAffected = b.database.Call("changes", true).Int() - beforeChanges
-		lastInsertId = b.lastInsertRowID()
-		return rowsAffected, lastInsertId, nil
+		if _, err := jsCall(b.database, "exec", map[string]any{"sql": sqlStr}); err != nil {
+			return 0, 0, fmt.Errorf("sqlite exec failed: %w", err)
+		}
+	} else {
+		stmt, err := b.prepare(sqlStr)
+		if err != nil {
+			return 0, 0, fmt.Errorf("sqlite exec failed: %w", err)
+		}
+		defer finalize(stmt)
+
+		if err := bindParams(stmt, params); err != nil {
+			return 0, 0, fmt.Errorf("sqlite exec failed: %w", err)
+		}
+		for {
+			more, err := step(stmt)
+			if err != nil {
+				return 0, 0, fmt.Errorf("sqlite exec failed: %w", err)
+			}
+			if !more {
+				break
+			}
+		}
 	}
 
-	stmt := b.database.Call("prepare", sqlStr)
-	defer stmt.Call("finalize")
-
-	jsParams, err := b.normalizeParams(stmt, params)
+	afterChanges, err := b.changes()
 	if err != nil {
 		return 0, 0, err
 	}
-	if !jsParams.IsUndefined() {
-		stmt.Call("bind", jsParams)
+	lastInsertId, err = b.lastInsertRowID()
+	if err != nil {
+		return 0, 0, err
 	}
-	for stmt.Call("step").Bool() {
-	}
-
-	rowsAffected = b.database.Call("changes", true).Int() - beforeChanges
-	lastInsertId = b.lastInsertRowID()
-	return rowsAffected, lastInsertId, err
+	return afterChanges - beforeChanges, lastInsertId, nil
 }
 
 // Query executes a query and returns results.
 func (b *APIOO) Query(sqlStr string, params []any) (columns []string, rows [][]any, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("sqlite query failed: %v", r)
-		}
-	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.database.IsUndefined() {
+	if b.database.IsUndefined() || b.database.IsNull() {
 		return nil, nil, fmt.Errorf("missing database")
 	}
 
-	stmt := b.database.Call("prepare", sqlStr)
-	defer stmt.Call("finalize")
-
-	jsParams, err := b.normalizeParams(stmt, params)
+	stmt, err := b.prepare(sqlStr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("sqlite query failed: %w", err)
 	}
-	if !jsParams.IsUndefined() {
-		stmt.Call("bind", jsParams)
+	defer finalize(stmt)
+
+	if err := bindParams(stmt, params); err != nil {
+		return nil, nil, fmt.Errorf("sqlite query failed: %w", err)
 	}
 
-	columns = b.readColumnNames(stmt)
+	columns, err = readColumnNames(stmt)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sqlite query failed: %w", err)
+	}
 
-	for stmt.Call("step").Bool() {
-		rowJS := stmt.Call("get", js.Global().Get("Array").New())
+	for {
+		more, err := step(stmt)
+		if err != nil {
+			return nil, nil, fmt.Errorf("sqlite query failed: %w", err)
+		}
+		if !more {
+			break
+		}
+		rowJS, err := jsCall(stmt, "get", js.Global().Get("Array").New())
+		if err != nil {
+			return nil, nil, fmt.Errorf("sqlite query failed: %w", err)
+		}
 		row := make([]any, rowJS.Length())
 		for j := 0; j < rowJS.Length(); j++ {
 			row[j] = normalizeResultValue(rowJS.Index(j))
@@ -169,63 +190,103 @@ func (b *APIOO) Query(sqlStr string, params []any) (columns []string, rows [][]a
 		rows = append(rows, row)
 	}
 
-	return columns, rows, err
+	return columns, rows, nil
 }
 
 // Begin starts a transaction.
-func (b *APIOO) Begin() (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("sqlite begin failed: %v", r)
-		}
-	}()
+func (b *APIOO) Begin() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.database.Call("exec", map[string]any{"sql": "BEGIN IMMEDIATE;"})
+	if _, err := jsCall(b.database, "exec", map[string]any{"sql": "BEGIN IMMEDIATE;"}); err != nil {
+		return fmt.Errorf("sqlite begin failed: %w", err)
+	}
 	return nil
 }
 
 // Commit commits a transaction.
-func (b *APIOO) Commit() (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("sqlite commit failed: %v", r)
-		}
-	}()
+func (b *APIOO) Commit() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.database.Call("exec", map[string]any{"sql": "COMMIT;"})
+	if _, err := jsCall(b.database, "exec", map[string]any{"sql": "COMMIT;"}); err != nil {
+		return fmt.Errorf("sqlite commit failed: %w", err)
+	}
 	return nil
 }
 
 // Rollback rolls back a transaction.
-func (b *APIOO) Rollback() (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("sqlite rollback failed: %v", r)
-		}
-	}()
+func (b *APIOO) Rollback() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.database.Call("exec", map[string]any{"sql": "ROLLBACK;"})
+	if _, err := jsCall(b.database, "exec", map[string]any{"sql": "ROLLBACK;"}); err != nil {
+		return fmt.Errorf("sqlite rollback failed: %w", err)
+	}
 	return nil
 }
 
 // Close closes the database connection.
-func (b *APIOO) Close() (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("sqlite close failed: %v", r)
-		}
-	}()
+func (b *APIOO) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.database.Call("close")
+	if b.database.IsUndefined() || b.database.IsNull() {
+		return nil
+	}
+	if _, err := jsCall(b.database, "close"); err != nil {
+		return fmt.Errorf("sqlite close failed: %w", err)
+	}
 	return nil
+}
+
+// --- statement helpers ---
+
+func (b *APIOO) prepare(sqlStr string) (js.Value, error) {
+	stmt, err := jsCall(b.database, "prepare", sqlStr)
+	if err != nil {
+		return js.Undefined(), err
+	}
+	if stmt.IsUndefined() || stmt.IsNull() {
+		return js.Undefined(), fmt.Errorf("prepare returned no statement")
+	}
+	return stmt, nil
+}
+
+// finalize releases a prepared statement; its own error is not actionable.
+func finalize(stmt js.Value) {
+	if stmt.IsUndefined() || stmt.IsNull() {
+		return
+	}
+	_, _ = jsCall(stmt, "finalize")
+}
+
+func bindParams(stmt js.Value, params []any) error {
+	jsParams, err := normalizeParams(stmt, params)
+	if err != nil {
+		return err
+	}
+	if jsParams.IsUndefined() {
+		return nil
+	}
+	_, err = jsCall(stmt, "bind", jsParams)
+	return err
+}
+
+func step(stmt js.Value) (bool, error) {
+	v, err := jsCall(stmt, "step")
+	if err != nil {
+		return false, err
+	}
+	return boolValue(v), nil
+}
+
+func (b *APIOO) changes() (int, error) {
+	v, err := jsCall(b.database, "changes", true)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite changes failed: %w", err)
+	}
+	return intValue(v), nil
 }
 
 // --- helpers ported from upstream sqlite-worker.js ---
@@ -244,7 +305,7 @@ func numericParamIndex(name string) int {
 	return n
 }
 
-func (b *APIOO) normalizeParams(stmt js.Value, params []any) (js.Value, error) {
+func normalizeParams(stmt js.Value, params []any) (js.Value, error) {
 	if len(params) == 0 {
 		return js.Undefined(), nil
 	}
@@ -256,10 +317,14 @@ func (b *APIOO) normalizeParams(stmt js.Value, params []any) (js.Value, error) {
 	// of order (e.g. UPDATE ... SET col=$3 WHERE k=$1).
 	paramCount := 0
 	if pc := stmt.Get("parameterCount"); !pc.IsUndefined() {
-		paramCount = pc.Int()
+		paramCount = intValue(pc)
 	} else {
 		// Methods/getters aren't canonical in oo1; fall back to integer read.
-		paramCount = stmt.Call("getParameterCount").Int()
+		v, err := jsCall(stmt, "getParameterCount")
+		if err != nil {
+			return js.Undefined(), err
+		}
+		paramCount = intValue(v)
 	}
 
 	normalized := make([]any, 0, paramCount)
@@ -267,8 +332,12 @@ func (b *APIOO) normalizeParams(stmt js.Value, params []any) (js.Value, error) {
 
 	for i := 1; i <= paramCount; i++ {
 		bindName := ""
-		if name := stmt.Call("getParamName", i); !name.IsUndefined() && !name.IsNull() {
-			bindName = name.String()
+		name, err := jsCall(stmt, "getParamName", i)
+		if err != nil {
+			return js.Undefined(), err
+		}
+		if !name.IsUndefined() && !name.IsNull() {
+			bindName = stringValue(name)
 		}
 
 		var idx int
@@ -299,35 +368,49 @@ func (b *APIOO) normalizeParams(stmt js.Value, params []any) (js.Value, error) {
 	return arr, nil
 }
 
-func (b *APIOO) readColumnNames(stmt js.Value) []string {
+func readColumnNames(stmt js.Value) ([]string, error) {
 	colCount := 0
 	if cc := stmt.Get("columnCount"); !cc.IsUndefined() {
-		colCount = cc.Int()
+		colCount = intValue(cc)
 	} else {
-		colCount = stmt.Call("getColumnCount").Int()
+		v, err := jsCall(stmt, "getColumnCount")
+		if err != nil {
+			return nil, err
+		}
+		colCount = intValue(v)
 	}
 	if colCount <= 0 {
-		return []string{}
+		return []string{}, nil
 	}
-	colArr := stmt.Call("getColumnNames", js.Global().Get("Array").New())
+	colArr, err := jsCall(stmt, "getColumnNames", js.Global().Get("Array").New())
+	if err != nil {
+		return nil, err
+	}
 	out := make([]string, colArr.Length())
 	for i := 0; i < colArr.Length(); i++ {
-		out[i] = colArr.Index(i).String()
+		out[i] = stringValue(colArr.Index(i))
 	}
-	return out
+	return out, nil
 }
 
-func (b *APIOO) lastInsertRowID() int {
-	stmt := b.database.Call("prepare", "SELECT last_insert_rowid() AS id;")
-	defer stmt.Call("finalize")
-	if !stmt.Call("step").Bool() {
-		return 0
+func (b *APIOO) lastInsertRowID() (int, error) {
+	stmt, err := b.prepare("SELECT last_insert_rowid() AS id;")
+	if err != nil {
+		return 0, fmt.Errorf("sqlite last insert id failed: %w", err)
 	}
-	v := stmt.Call("get", 0)
-	if v.Type() == js.TypeNumber {
-		return v.Int()
+	defer finalize(stmt)
+	more, err := step(stmt)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite last insert id failed: %w", err)
 	}
-	return 0
+	if !more {
+		return 0, nil
+	}
+	v, err := jsCall(stmt, "get", 0)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite last insert id failed: %w", err)
+	}
+	return intValue(v), nil
 }
 
 func normalizeResultValue(val js.Value) any {
@@ -348,7 +431,7 @@ func normalizeResultValue(val js.Value) any {
 	case js.TypeObject:
 		// Uint8Array -> []byte (BLOB)
 		c := val.Get("constructor")
-		if !c.IsUndefined() && c.Get("name").String() == "Uint8Array" {
+		if !c.IsUndefined() && stringValue(c.Get("name")) == "Uint8Array" {
 			out := make([]byte, val.Length())
 			js.CopyBytesToGo(out, val)
 			return out

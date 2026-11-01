@@ -36,6 +36,24 @@ db, err := sql.Open("wasmsqlite", "file=/app.db")
 - `sqlite3.js` (which defines `sqlite3InitModule`) and `sqlite3.wasm` must be
   served next to the worker that runs the WASM binary. godash downloads the
   official SQLite WASM distribution into `web/` automatically.
+- A Content-Security-Policy, if the host sends one, must allow `'unsafe-eval'`
+  (or no `script-src` at all). The driver installs a small JavaScript try/catch
+  wrapper with the `Function` constructor; see below.
+
+## Error handling
+
+A failed SQLite statement is a normal, expected outcome (a missing table, a
+constraint violation, a failed `ROLLBACK`), and the driver always returns it as
+a Go `error` — it never panics.
+
+That matters for TinyGo: the SQLite OO API signals failure by throwing a
+JavaScript exception, and `syscall/js` turns a thrown value into a Go panic.
+Recovering from that panic in Go only works on the standard Go toolchain. TinyGo
+release workers are commonly built with `-panic=trap`, where `recover()` never
+runs and one panic traps the whole wasm module (the worker dies and every
+in-flight RPC hangs). So the exception is caught on the JavaScript side: the
+driver creates one helper function with `new Function(...)` that runs the call
+inside `try/catch` and returns `{ ok, value }` or `{ ok, error }`.
 
 ## Scope
 
