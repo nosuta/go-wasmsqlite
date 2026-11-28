@@ -40,6 +40,11 @@ db, err := sql.Open("wasmsqlite", "file=/app.db")
   (or no `script-src` at all). The driver installs a small JavaScript try/catch
   wrapper with the `Function` constructor; see below.
 
+`sqlite3InitModule()` can run only once per Worker (its Emscripten build
+consumes a one-shot global init state). The driver therefore initializes the
+module once and shares it across connections, so `database/sql` may open — and
+reopen after a failure — more than one connection in the same Worker.
+
 ## Error handling
 
 A failed SQLite statement is a normal, expected outcome (a missing table, a
@@ -65,3 +70,18 @@ Intentionally excluded: golang-migrate integration, asset embedding, VFS
 detection, and database dump/load. The published module previously carried
 these (and debug logging); they are removed because the only consumer is the
 godash web SQLite wrapper, which uses the driver directly.
+
+## Tests
+
+`go test ./...` covers the parts that compile natively. The OPFS behaviour runs
+in a browser: `webtest/` holds a `js && wasm` test binary, executed with a
+wasmbrowsertest-style harness that serves `sqlite3.js`/`sqlite3.wasm` next to the
+worker (for example godash's `cmd/go_js_wasm_exec`):
+
+```sh
+GOOS=js GOARCH=wasm go test -exec <path-to-go_js_wasm_exec> ./webtest
+```
+
+It covers reopening the database in one Worker, which is what an application
+does when it retries a failed open.
+

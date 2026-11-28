@@ -49,7 +49,9 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	oo.unlockASAP = opts.UnlockASAP
 	if _, err := oo.Open(opts.File, opts.VFS); err != nil {
-		return nil, fmt.Errorf("failed to open database: %w", err)
+		// APIOO.Open already contextualizes the failure; wrapping it again
+		// only repeats "failed to open database" in the user-visible error.
+		return nil, err
 	}
 	return &Conn{api: oo}, nil
 }

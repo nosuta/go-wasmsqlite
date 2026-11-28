@@ -29,20 +29,52 @@ func NewAPIOO() (*APIOO, error) {
 	return &APIOO{}, nil
 }
 
-// Init initializes OO API.
+// module caches the one SQLite JS module of this Worker.
+//
+// sqlite3InitModule() can run only once per Worker: the Emscripten build
+// consumes a one-shot global init state, so a second call fails inside the
+// module loader ("globalThis.sqlite3InitModuleState is missing", then
+// "Cannot read properties of undefined (reading 'has')"). Every database/sql
+// connection — including every retry of a failed open — constructs a new
+// APIOO, so the initialized module must belong to the Worker, not to one
+// adapter. A failed init is cached too: the one-shot state is already spent,
+// so a retry in the same Worker cannot succeed and would only mask the real
+// error with the loader's TypeError.
+var (
+	moduleOnce  sync.Once
+	moduleValue js.Value
+	moduleErr   error
+)
+
+// sqliteModule returns the Worker's initialized SQLite JS module.
+func sqliteModule() (js.Value, error) {
+	moduleOnce.Do(func() {
+		if js.Global().Get("sqlite3InitModule").IsUndefined() {
+			moduleErr = fmt.Errorf("missing sqlite3InitModule")
+			return
+		}
+		sqlite, err := callAsync(js.Global(), "sqlite3InitModule")
+		if err != nil {
+			moduleErr = fmt.Errorf("failed to initialize sqlite3: %w", err)
+			return
+		}
+		if sqlite.IsUndefined() || sqlite.IsNull() {
+			moduleErr = fmt.Errorf("failed to initialize sqlite3: no module returned")
+			return
+		}
+		moduleValue = sqlite
+	})
+	return moduleValue, moduleErr
+}
+
+// Init attaches the Worker's SQLite module to this adapter.
 func (b *APIOO) Init() error {
 	if !b.sqlite.IsNull() && !b.sqlite.IsUndefined() {
 		return nil
 	}
-	if js.Global().Get("sqlite3InitModule").IsUndefined() {
-		return fmt.Errorf("missing sqlite3InitModule")
-	}
-	sqlite, err := callAsync(js.Global(), "sqlite3InitModule")
+	sqlite, err := sqliteModule()
 	if err != nil {
-		return fmt.Errorf("failed to initialize sqlite3: %w", err)
-	}
-	if sqlite.IsUndefined() || sqlite.IsNull() {
-		return fmt.Errorf("failed to initialize sqlite3: no module returned")
+		return err
 	}
 	b.sqlite = sqlite
 	return nil
