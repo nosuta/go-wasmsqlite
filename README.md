@@ -1,5 +1,7 @@
 # go-wasmsqlite
 
+A fork of [go-wasmsqlite](https://github.com/lightninglabs/go-wasmsqlite).
+
 A minimal WebAssembly SQLite driver for Go's `database/sql`, running SQLite
 inside the same Web Worker as the Go WASM binary with **OPFS** persistence.
 
